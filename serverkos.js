@@ -383,6 +383,139 @@ function bentukKeluar(versi, item) {
     };
 }
 
+// ---------- public api ----------
+function ambilJSONDenganTimeout(urlString, options = {}, timeoutMs = 4500) {
+    return new Promise((resolve, reject) => {
+        const req = https.get(urlString, options, (res) => {
+            let raw = '';
+            res.on('data', (chunk) => {
+                raw += chunk;
+            });
+            res.on('end', () => {
+                if (res.statusCode < 200 || res.statusCode >= 300) {
+                    return reject(new Error(`HTTP status ${res.statusCode}`));
+                }
+                try {
+                    resolve(JSON.parse(raw));
+                } catch {
+                    reject(new Error('Format respons bukan JSON valid'));
+                }
+            });
+        });
+
+        req.setTimeout(timeoutMs, () => {
+            req.destroy(new Error(`Timeout setelah ${timeoutMs}ms`));
+        });
+
+        req.on('error', (err) => reject(err));
+    });
+}
+
+async function ambilDetailWilayahNominatim(lat, lon) {
+    try {
+        const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&addressdetails=1`;
+        const parsed = await ambilJSONDenganTimeout(url, {
+            headers: {
+                'User-Agent': 'AplikasiKosUntadPalu/2.0 (f5512510027@untad.ac.id)'
+            }
+        });
+
+        if (!parsed || !parsed.address) {
+            return {
+                sumber: 'Nominatim (OpenStreetMap)',
+                atribusi: 'Data © OpenStreetMap contributors',
+                status: 'fallback',
+                pesan: 'Data wilayah tidak ditemukan pada respons Nominatim',
+                kota_default: 'Palu',
+                provinsi_default: 'Sulawesi Tengah'
+            };
+        }
+
+        const addr = parsed.address;
+        const kota = addr.city || addr.town || addr.county || 'Palu';
+        const kecamatan = addr.district || addr.municipality || addr.city_district || 'Kecamatan tidak tercatat';
+        const provinsi = addr.state || 'Sulawesi Tengah';
+        const kodePos = addr.postcode || '-';
+
+        return {
+            sumber: 'Nominatim (OpenStreetMap)',
+            atribusi: 'Data © OpenStreetMap contributors',
+            status: 'ok',
+            display_name: `${kecamatan}, ${kota}, ${provinsi}, ${kodePos}, Indonesia`,
+            kecamatan,
+            kota,
+            provinsi,
+            postcode: kodePos
+        };
+    } catch (err) {
+        console.warn('[Fallback Nominatim]:', err.message);
+        return {
+            sumber: 'Nominatim (OpenStreetMap)',
+            atribusi: 'Data © OpenStreetMap contributors',
+            status: 'fallback',
+            pesan: 'Layanan Nominatim lambat/tidak terjangkau, data utama kos tetap aman',
+            kota_default: 'Palu',
+            provinsi_default: 'Sulawesi Tengah'
+        };
+    }
+}
+
+async function ambilJarakKeUntadOSRM(lat, lon) {
+    try {
+        // Format OSRM: {longitude},{latitude};{longitude},{latitude}
+        const url = `https://router.project-osrm.org/route/v1/driving/${encodeURIComponent(lon)},${encodeURIComponent(lat)};${KOORDINAT_UNTAD.longitude},${KOORDINAT_UNTAD.latitude}?overview=false`;
+        const parsed = await ambilJSONDenganTimeout(
+            url,
+            {
+                headers: {
+                    'User-Agent': 'AplikasiKosUntadPalu/2.0 (f5512510027@untad.ac.id)'
+                }
+            },
+            5000
+        );
+
+        if (!parsed || parsed.code !== 'Ok' || !Array.isArray(parsed.routes) || parsed.routes.length === 0) {
+            throw new Error('Rute OSRM tidak ditemukan');
+        }
+
+        const rute = parsed.routes[0];
+        const jarakMeter = Math.round(rute.distance);
+        const jarakKm = Number((rute.distance / 1000).toFixed(2));
+        const estimasiMenitMotor = Math.max(1, Math.round(rute.duration / 60));
+        const estimasiMenitJalanKaki = Math.max(1, Math.round(jarakMeter / 80));
+
+        return {
+            sumber: 'OSRM Routing API (router.project-osrm.org)',
+            atribusi: 'Routing by OSRM & Map data © OpenStreetMap contributors',
+            fungsi: 'Menghitung jarak rute jalan raya dan estimasi waktu tempuh dari kos menuju Kampus Universitas Tadulako',
+            status: 'ok',
+            tujuan: 'Kampus Universitas Tadulako (Tondo, Palu)',
+            koordinat_tujuan: {
+                lat: KOORDINAT_UNTAD.latitude,
+                lng: KOORDINAT_UNTAD.longitude
+            },
+            jarak_meter: jarakMeter,
+            jarak_km: jarakKm,
+            estimasi_waktu_motor_menit: estimasiMenitMotor,
+            estimasi_waktu_jalan_kaki_menit: estimasiMenitJalanKaki
+        };
+    } catch (err) {
+        console.warn('[Fallback OSRM]:', err.message);
+        return {
+            sumber: 'OSRM Routing API (router.project-osrm.org)',
+            atribusi: 'Routing by OSRM & Map data © OpenStreetMap contributors',
+            fungsi: 'Menghitung jarak rute jalan raya dan estimasi waktu tempuh dari kos menuju Kampus Universitas Tadulako',
+            status: 'fallback',
+            tujuan: 'Kampus Universitas Tadulako (Tondo, Palu)',
+            jarak_meter: null,
+            jarak_km: null,
+            estimasi_waktu_motor_menit: null,
+            estimasi_waktu_jalan_kaki_menit: null,
+            pesan: 'Server OSRM eksternal sedang lambat/timeout, data utama kos tetap ditampilkan'
+        };
+    }
+}
+
 // ---------- handler ----------
 async function tanganiOpenApi(req, res) {
     const isi = await fs.readFile(OPENAPI_FILE, 'utf8');
